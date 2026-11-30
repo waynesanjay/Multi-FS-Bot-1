@@ -1,148 +1,114 @@
-import motor.motor_asyncio
-from config import DB_URI, DB_NAME
+# database/db_premium.py
 from pytz import timezone
 from datetime import datetime, timedelta
 
-# Create an async client with Motor
-dbclient = motor.motor_asyncio.AsyncIOMotorClient(DB_URI)
-database = dbclient[DB_NAME]
-collection = database['premium-users']
+from database.mongo import get_client
 
 IST = timezone("Asia/Kolkata")
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  BASIC HELPERS
+#  PREMIUM DB  (per-bot — pass bot_id at construction)
 # ═══════════════════════════════════════════════════════════════════
-async def is_premium_user(user_id):
-    user = await collection.find_one({"user_id": user_id})
-    return user is not None
+class PremiumDB:
 
+    def __init__(self, DB_URI, DB_NAME, bot_id: str):
+        self.dbclient = get_client()          # shared client
+        self.database = self.dbclient[DB_NAME]
+        self.bot_id = bot_id
+        self.collection = self.database[f'premium-users_{bot_id}']
 
-async def remove_premium(user_id):
-    await collection.delete_one({"user_id": user_id})
+    async def is_premium_user(self, user_id):
+        user = await self.collection.find_one({"user_id": user_id}, {"_id": 1})
+        return user is not None
 
+    async def remove_premium(self, user_id):
+        await self.collection.delete_one({"user_id": user_id})
 
-async def count_premium_users() -> int:
-    return await collection.count_documents({})
+    async def count_premium_users(self) -> int:
+        return await self.collection.count_documents({})
 
+    async def remove_expired_users(self):
+        now_iso = datetime.now(IST).isoformat()
+        await self.collection.delete_many({"expiration_timestamp": {"$lte": now_iso}})
 
-# ═══════════════════════════════════════════════════════════════════
-#  EXPIRY CLEANUP  (Option 1 — bulk delete, no full scan)
-# ═══════════════════════════════════════════════════════════════════
-async def remove_expired_users():
-    now_iso = datetime.now(IST).isoformat()
-    await collection.delete_many({"expiration_timestamp": {"$lte": now_iso}})
+    async def list_premium_users(self):
+        premium_users = self.collection.find({})
+        premium_user_list = []
 
+        async for user in premium_users:
+            user_id = user["user_id"]
+            expiration_timestamp = user["expiration_timestamp"]
 
-# ═══════════════════════════════════════════════════════════════════
-#  LIST  (used by "View List" in premium panel — full details)
-# ═══════════════════════════════════════════════════════════════════
-async def list_premium_users():
-    premium_users = collection.find({})
-    premium_user_list = []
+            expiration_time = datetime.fromisoformat(expiration_timestamp).astimezone(IST)
+            remaining_time = expiration_time - datetime.now(IST)
 
-    async for user in premium_users:
-        user_id = user["user_id"]
-        expiration_timestamp = user["expiration_timestamp"]
+            if remaining_time.total_seconds() > 0:
+                days, hours, minutes, seconds = (
+                    remaining_time.days,
+                    remaining_time.seconds // 3600,
+                    (remaining_time.seconds // 60) % 60,
+                    remaining_time.seconds % 60,
+                )
+                expiry_info = f"{days}d {hours}h {minutes}m {seconds}s left"
+                formatted_expiry_time = expiration_time.strftime('%Y-%m-%d %H:%M:%S %p IST')
+                premium_user_list.append(
+                    f"UserID: {user_id} - Expiry: {expiry_info} (Expires at {formatted_expiry_time})"
+                )
 
-        expiration_time = datetime.fromisoformat(expiration_timestamp).astimezone(IST)
+        return premium_user_list
+
+    async def add_premium(self, user_id, time_value, time_unit):
+        time_unit = time_unit.lower()
+        now = datetime.now(IST)
+
+        if time_unit == 's':
+            expiration_time = now + timedelta(seconds=time_value)
+        elif time_unit == 'm':
+            expiration_time = now + timedelta(minutes=time_value)
+        elif time_unit == 'h':
+            expiration_time = now + timedelta(hours=time_value)
+        elif time_unit == 'd':
+            expiration_time = now + timedelta(days=time_value)
+        elif time_unit == 'y':
+            expiration_time = now + timedelta(days=365 * time_value)
+        else:
+            raise ValueError("Invalid time unit. Use 's', 'm', 'h', 'd', or 'y'.")
+
+        premium_data = {
+            "user_id": user_id,
+            "expiration_timestamp": expiration_time.isoformat(),
+        }
+
+        await self.collection.update_one(
+            {"user_id": user_id},
+            {"$set": premium_data},
+            upsert=True
+        )
+
+        return expiration_time.strftime('%Y-%m-%d %H:%M:%S %p IST')
+
+    async def check_user_plan(self, user_id):
+        user = await self.collection.find_one({"user_id": user_id})
+        if not user:
+            return "No active plan."
+
+        expiration_time = datetime.fromisoformat(user["expiration_timestamp"]).astimezone(IST)
         remaining_time = expiration_time - datetime.now(IST)
+        total_seconds = int(remaining_time.total_seconds())
 
-        if remaining_time.total_seconds() > 0:
-            days, hours, minutes, seconds = (
-                remaining_time.days,
-                remaining_time.seconds // 3600,
-                (remaining_time.seconds // 60) % 60,
-                remaining_time.seconds % 60,
-            )
-            expiry_info = f"{days}d {hours}h {minutes}m {seconds}s left"
-            formatted_expiry_time = expiration_time.strftime('%Y-%m-%d %H:%M:%S %p IST')
-            premium_user_list.append(
-                f"UserID: {user_id} - Expiry: {expiry_info} (Expires at {formatted_expiry_time})"
-            )
+        if total_seconds <= 0:
+            return "Your premium plan has expired."
 
-    return premium_user_list
+        days = remaining_time.days
+        hours = remaining_time.seconds // 3600
+        minutes = (remaining_time.seconds // 60) % 60
+        seconds = remaining_time.seconds % 60
 
+        if total_seconds < 3600:
+            return f"⚠️ Expires in {minutes}m {seconds}s — renew now to keep access!"
 
-# ═══════════════════════════════════════════════════════════════════
-#  ADD PREMIUM
-# ═══════════════════════════════════════════════════════════════════
-async def add_premium(user_id, time_value, time_unit):
-    time_unit = time_unit.lower()
-    now = datetime.now(IST)
+        if total_seconds < 86400:
+            return f"⚠️ Expires in {hours}h {minutes}m — renew soon to avoid interruption!"
 
-    if time_unit == 's':
-        expiration_time = now + timedelta(seconds=time_value)
-    elif time_unit == 'm':
-        expiration_time = now + timedelta(minutes=time_value)
-    elif time_unit == 'h':
-        expiration_time = now + timedelta(hours=time_value)
-    elif time_unit == 'd':
-        expiration_time = now + timedelta(days=time_value)
-    elif time_unit == 'y':
-        expiration_time = now + timedelta(days=365 * time_value)
-    else:
-        raise ValueError("Invalid time unit. Use 's', 'm', 'h', 'd', or 'y'.")
-
-    premium_data = {
-        "user_id": user_id,
-        "expiration_timestamp": expiration_time.isoformat(),
-    }
-
-    await collection.update_one(
-        {"user_id": user_id},
-        {"$set": premium_data},
-        upsert=True
-    )
-
-    formatted_expiration = expiration_time.strftime('%Y-%m-%d %H:%M:%S %p IST')
-    return formatted_expiration
-
-
-# ═══════════════════════════════════════════════════════════════════
-#  CHECK PLAN  (with early-warning notifications)
-# ═══════════════════════════════════════════════════════════════════
-async def check_user_plan(user_id):
-    """
-    Returns a status string for /profile.
-
-    Branches:
-      • No record              → "No active plan."
-      • Already expired        → "Your premium plan has expired."
-      • Expiring in < 1 hour   → "⚠️ Expires in Xm Ys — renew now!"
-      • Expiring in < 1 day    → "⚠️ Expires in Xh Ym — renew soon!"
-      • Active (≥ 1 day left)  → "Your premium plan is active. Xd Yh Zm Ws left."
-    """
-    user = await collection.find_one({"user_id": user_id})
-    if not user:
-        return "No active plan."
-
-    expiration_timestamp = user["expiration_timestamp"]
-    expiration_time = datetime.fromisoformat(expiration_timestamp).astimezone(IST)
-    remaining_time = expiration_time - datetime.now(IST)
-    total_seconds = int(remaining_time.total_seconds())
-
-    # already expired
-    if total_seconds <= 0:
-        return "Your premium plan has expired."
-
-    days = remaining_time.days
-    hours = remaining_time.seconds // 3600
-    minutes = (remaining_time.seconds // 60) % 60
-    seconds = remaining_time.seconds % 60
-
-    # ⚠️ less than 1 hour left
-    if total_seconds < 3600:
-        return (
-            f"⚠️ Expires in {minutes}m {seconds}s — renew now to keep access!"
-        )
-
-    # ⚠️ less than 1 day left
-    if total_seconds < 86400:
-        return (
-            f"⚠️ Expires in {hours}h {minutes}m — renew soon to avoid interruption!"
-        )
-
-    # active, plenty of time
-    return f"Your premium plan is active. {days}d {hours}h {minutes}m {seconds}s left."
+        return f"Your premium plan is active. {days}d {hours}h {minutes}m {seconds}s left."

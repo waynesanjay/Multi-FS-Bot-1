@@ -1,9 +1,8 @@
-import motor
-import motor.motor_asyncio
-import pymongo
+# database/database.py
+import time
 import logging
-from datetime import datetime, timedelta
 
+from database.mongo import get_client
 from config import DB_URI, DB_NAME
 
 logging.basicConfig(level=logging.INFO)
@@ -21,6 +20,19 @@ default_verify = {
 DEFAULT_AUTO_DELETE_TIMER = 300
 DEFAULT_FS_EXPIRY_TIMER   = 600
 
+# Settings/admins/fsub docs are cached in memory for this many seconds.
+# Every write through this class clears the cache immediately.
+CACHE_TTL = 30
+
+_REGISTRY = {}   # bot_id -> SS_BOTZ  (so /fsettings writes hit the live cache)
+
+
+def get_db(bot_id: str):
+    db = _REGISTRY.get(bot_id)
+    if db is None:
+        db = SS_BOTZ(DB_URI, DB_NAME, bot_id)
+    return db
+
 
 def new_user(id):
     return {
@@ -35,46 +47,66 @@ def new_user(id):
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  MAIN DB CLASS
+#  MAIN DB CLASS  (per-bot — pass bot_id at construction)
 # ═══════════════════════════════════════════════════════════════════════
 class SS_BOTZ:
 
-    def __init__(self, DB_URI, DB_NAME):
-        self.dbclient = motor.motor_asyncio.AsyncIOMotorClient(DB_URI)
+    def __init__(self, DB_URI, DB_NAME, bot_id: str):
+        self.dbclient = get_client()            # shared client
         self.database = self.dbclient[DB_NAME]
+        self.bot_id = bot_id
 
-        # ── Per-user / per-row collections ──────────────────────────
-        self.user_data              = self.database['users']
-        self.count_data             = self.database['count']
-        self.banned_user_data       = self.database['banned_user']
-        self.rqst_fsub_Channel_data = self.database['request_forcesub_channel']
+        self.user_data              = self.database[f'users_{bot_id}']
+        self.count_data             = self.database[f'count_{bot_id}']
+        self.banned_user_data       = self.database[f'banned_user_{bot_id}']
+        self.rqst_fsub_Channel_data = self.database[f'request_fsub_{bot_id}']
+        self.bot_stgs               = self.database[f'bot_settings_{bot_id}']
+        self.autodel                = self.database[f'autodel_{bot_id}']
 
-        # ── Single-collection, 3 documents ──────────────────────────
-        self.bot_stgs               = self.database['bot_stgs']
-        # docs: {"_id": "bot_settings"}, {"_id": "admins"}, {"_id": "fsub"}
+        self._cache = {}
+        _REGISTRY[bot_id] = self
+
+    async def ensure_indexes(self):
+        try:
+            await self.autodel.create_index("due")
+        except Exception as e:
+            logging.warning(f"[{self.bot_id}] index error: {e}")
 
     # ═════════════════════════════════════════════════════════════════
-    #  INTERNAL HELPERS
+    #  CACHE + INTERNAL HELPERS
     # ═════════════════════════════════════════════════════════════════
+    async def _cached(self, doc_id: str):
+        now = time.monotonic()
+        hit = self._cache.get(doc_id)
+        if hit and now - hit[0] < CACHE_TTL:
+            return hit[1]
+        doc = await self.bot_stgs.find_one({"_id": doc_id})
+        self._cache[doc_id] = (now, doc)
+        return doc
+
+    def _invalidate(self):
+        self._cache.clear()
+
     async def _get_settings(self) -> dict:
-        return await self.bot_stgs.find_one({"_id": "bot_settings"}) or {}
+        return await self._cached("bot_settings") or {}
 
     async def _set_settings(self, patch: dict):
         await self.bot_stgs.update_one(
             {"_id": "bot_settings"}, {"$set": patch}, upsert=True,
         )
+        self._invalidate()
 
     # ═════════════════════════════════════════════════════════════════
     #  USER DATA
     # ═════════════════════════════════════════════════════════════════
     async def present_user(self, user_id: int):
-        return bool(await self.user_data.find_one({'_id': user_id}))
+        return bool(await self.user_data.find_one({'_id': user_id}, {'_id': 1}))
 
     async def add_user(self, user_id: int):
         await self.user_data.insert_one({'_id': user_id})
 
     async def full_userbase(self):
-        docs = await self.user_data.find().to_list(length=None)
+        docs = await self.user_data.find({}, {'_id': 1}).to_list(length=None)
         return [d['_id'] for d in docs]
 
     async def del_user(self, user_id: int):
@@ -104,8 +136,8 @@ class SS_BOTZ:
     #  ADMINS
     # ═════════════════════════════════════════════════════════════════
     async def get_all_admins(self):
-        doc = await self.bot_stgs.find_one({"_id": "admins"})
-        return doc.get("ids", []) if doc else []
+        doc = await self._cached("admins")
+        return list(doc.get("ids", [])) if doc else []
 
     async def admin_exist(self, admin_id: int):
         return admin_id in await self.get_all_admins()
@@ -114,17 +146,19 @@ class SS_BOTZ:
         await self.bot_stgs.update_one(
             {"_id": "admins"}, {"$addToSet": {"ids": int(admin_id)}}, upsert=True,
         )
+        self._invalidate()
 
     async def del_admin(self, admin_id: int):
         await self.bot_stgs.update_one(
             {"_id": "admins"}, {"$pull": {"ids": int(admin_id)}},
         )
+        self._invalidate()
 
     # ═════════════════════════════════════════════════════════════════
     #  BANNED USERS
     # ═════════════════════════════════════════════════════════════════
     async def ban_user_exist(self, user_id: int):
-        return bool(await self.banned_user_data.find_one({'_id': user_id}))
+        return bool(await self.banned_user_data.find_one({'_id': user_id}, {'_id': 1}))
 
     async def add_ban_user(self, user_id: int):
         if not await self.ban_user_exist(user_id):
@@ -135,14 +169,14 @@ class SS_BOTZ:
             await self.banned_user_data.delete_one({'_id': user_id})
 
     async def get_ban_users(self):
-        docs = await self.banned_user_data.find().to_list(length=None)
+        docs = await self.banned_user_data.find({}, {'_id': 1}).to_list(length=None)
         return [d['_id'] for d in docs]
 
     # ═════════════════════════════════════════════════════════════════
     #  FORCE-SUB CHANNELS
     # ═════════════════════════════════════════════════════════════════
     async def show_channels(self):
-        doc = await self.bot_stgs.find_one({"_id": "fsub"})
+        doc = await self._cached("fsub")
         return [c["_id"] for c in doc.get("channels", [])] if doc else []
 
     async def channel_exist(self, channel_id: int):
@@ -157,15 +191,17 @@ class SS_BOTZ:
             {"$addToSet": {"channels": {"_id": channel_id, "mode": "off"}}},
             upsert=True,
         )
+        self._invalidate()
 
     async def rem_channel(self, channel_id: int):
         await self.bot_stgs.update_one(
             {"_id": "fsub"},
             {"$pull": {"channels": {"_id": int(channel_id)}}},
         )
+        self._invalidate()
 
     async def get_channel_mode(self, channel_id: int):
-        doc = await self.bot_stgs.find_one({"_id": "fsub"})
+        doc = await self._cached("fsub")
         if not doc:
             return "off"
         for c in doc.get("channels", []):
@@ -179,9 +215,10 @@ class SS_BOTZ:
             {"$set": {"channels.$[el].mode": mode}},
             array_filters=[{"el._id": int(channel_id)}],
         )
+        self._invalidate()
 
     async def get_fsub_stats(self):
-        doc = await self.bot_stgs.find_one({"_id": "fsub"})
+        doc = await self._cached("fsub")
         if not doc:
             return {"total": 0, "enabled": 0, "disabled": 0}
         channels = doc.get("channels", [])
@@ -212,7 +249,7 @@ class SS_BOTZ:
         try:
             found = await self.rqst_fsub_Channel_data.find_one({
                 '_id': int(channel_id), 'user_ids': int(user_id),
-            })
+            }, {'_id': 1})
             return bool(found)
         except Exception as e:
             print(f"[DB ERROR] req_user_exist: {e}")
@@ -222,7 +259,7 @@ class SS_BOTZ:
         return int(channel_id) in await self.show_channels()
 
     # ═════════════════════════════════════════════════════════════════
-    #  TIMERS  (auto-delete + fsub expiry, with saved-value memory)
+    #  TIMERS  (auto-delete + fsub expiry)
     # ═════════════════════════════════════════════════════════════════
     async def set_del_timer(self, value: int):
         value = int(value)
@@ -243,7 +280,6 @@ class SS_BOTZ:
         return (await self.get_del_timer()) > 0
 
     async def toggle_auto_delete(self, enable: bool):
-        """ON → restore saved timer. OFF → remember current value, then set 0."""
         if enable:
             saved = await self.get_del_timer_saved()
             await self._set_settings({"del_timer": saved})
@@ -270,7 +306,6 @@ class SS_BOTZ:
         return int(doc.get("forcesub_exp_saved", DEFAULT_FS_EXPIRY_TIMER))
 
     async def toggle_fs_timer(self, enable: bool):
-        """ON → restore saved expiry. OFF → remember current value, then set 0."""
         if enable:
             saved = await self.get_fs_timer_saved()
             await self._set_settings({"forcesub_exp": saved})
@@ -280,6 +315,24 @@ class SS_BOTZ:
             if cur > 0:
                 patch["forcesub_exp_saved"] = cur
             await self._set_settings(patch)
+
+    # ═════════════════════════════════════════════════════════════════
+    #  AUTO-DELETE QUEUE  (persisted — survives restarts / sleep)
+    # ═════════════════════════════════════════════════════════════════
+    async def add_autodel(self, chat_id: int, ids: list, delay: int):
+        await self.autodel.insert_one({
+            "chat_id": int(chat_id),
+            "ids": [int(i) for i in ids],
+            "due": time.time() + int(delay),
+        })
+
+    async def pop_due_autodel(self, limit: int = 100):
+        docs = await self.autodel.find(
+            {"due": {"$lte": time.time()}}
+        ).limit(limit).to_list(length=limit)
+        if docs:
+            await self.autodel.delete_many({"_id": {"$in": [d["_id"] for d in docs]}})
+        return docs
 
     # ═════════════════════════════════════════════════════════════════
     #  PROTECT CONTENT
@@ -295,7 +348,7 @@ class SS_BOTZ:
         await self._set_settings({"protect_content": bool(enable)})
 
     # ═════════════════════════════════════════════════════════════════
-    #  PREMIUM URL  (buy-now link, editable from settings → Premium)
+    #  PREMIUM URL
     # ═════════════════════════════════════════════════════════════════
     async def get_premium_url(self):
         doc = await self._get_settings()
@@ -303,7 +356,7 @@ class SS_BOTZ:
 
     async def set_premium_url(self, url: str):
         await self._set_settings({"premium_url": url.strip()})
-    
+
     # ═════════════════════════════════════════════════════════════════
     #  CAPTION
     # ═════════════════════════════════════════════════════════════════
@@ -378,7 +431,7 @@ class SS_BOTZ:
         return bool(doc.get("shortener", {}).get("enabled", False))
 
     # ═════════════════════════════════════════════════════════════════
-    #  TUTORIAL  (stored under shortener.tutorial)
+    #  TUTORIAL
     # ═════════════════════════════════════════════════════════════════
     async def set_tutorial(self, url: str):
         await self._set_settings({"shortener.tutorial": url})
@@ -445,6 +498,3 @@ class SS_BOTZ:
         cur['verified_time'] = verified_time
         cur['link']          = link
         await self.db_update_verify_status(user_id, cur)
-
-
-db = SS_BOTZ(DB_URI, DB_NAME)
