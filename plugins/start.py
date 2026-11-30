@@ -11,47 +11,26 @@ from pyrogram.types import (
 )
 from pyrogram.errors import FloodWait
 
-from bot import Bot
-from config import OWNER_ID, OWNER, BAN_SUPPORT, ADMIN_CHANNEL
+from bot import Bot, db
+from config import *
 from helper_func import (
     encode, decode, get_messages, is_subscribed, get_shortlink,
     get_exp_time, is_sub, admin,
     is_request_flood, log_request_attempt,
 )
-
-
-def _wait(e) -> int:
-    return int(getattr(e, "value", None) or getattr(e, "x", None) or 1)
-
-
-# ═══════════════════════════════════════════════════════════════════════
-#  PHOTO HELPER — upload a local image once, then reuse its file_id
-# ═══════════════════════════════════════════════════════════════════════
-async def send_photo_cached(client: Bot, message: Message, photo: str, **kw):
-    fid = client.photo_cache.get(photo, photo)
-    try:
-        sent = await message.reply_photo(photo=fid, **kw)
-    except Exception:
-        if fid != photo:                       # stale file_id → retry once
-            client.photo_cache.pop(photo, None)
-            sent = await message.reply_photo(photo=photo, **kw)
-        else:
-            raise
-    if photo not in client.photo_cache and getattr(sent, "photo", None):
-        client.photo_cache[photo] = sent.photo.file_id
-    return sent
+from database.db_premium import is_premium_user, check_user_plan, collection
 
 
 # ═══════════════════════════════════════════════════════════════════════
 #  START COMMAND
 # ═══════════════════════════════════════════════════════════════════════
 @Bot.on_message(filters.command('start') & filters.private)
-async def start_command(client: Bot, message: Message):
+async def start_command(client: Client, message: Message):
     user_id = message.from_user.id
-    is_premium = await client.prem.is_premium_user(user_id)
+    is_premium = await is_premium_user(user_id)
 
-    # banned?  (single lookup, not the whole ban list)
-    if await client.db.ban_user_exist(user_id):
+    # banned?
+    if user_id in await db.get_ban_users():
         return await message.reply_text(
             "<b>⛔️ You are Bᴀɴɴᴇᴅ from using this bot.</b>\n\n"
             "<i>Contact support if this is a mistake.</i>",
@@ -65,22 +44,22 @@ async def start_command(client: Bot, message: Message):
         return await not_joined(client, message)
 
     # verification?
-    if await client.db.verification_status():
-        cfg = await client.db.get_verification_cfg()
+    if await db.verification_status():
+        cfg = await db.get_verification_cfg()
         vry_url = cfg["url"]
         vry_api = cfg["api"]
         vry_tut = cfg["tutorial"]
-        vry_exp = await client.db.get_verify_expire()
+        vry_exp = await db.get_verify_expire()
 
-        if user_id == OWNER_ID or await client.db.admin_exist(user_id):
+        if user_id == OWNER_ID or user_id in await db.get_all_admins():
             verify = {"is_verified": True, "verify_token": None,
                       "verified_time": time.time(), "link": ""}
         else:
-            verify = await client.db.get_verify_status(user_id)
+            verify = await db.get_verify_status(user_id)
 
             if vry_url and vry_api:
                 if verify["is_verified"] and vry_exp < (time.time() - verify["verified_time"]):
-                    await client.db.update_verify_status(user_id, is_verified=False)
+                    await db.update_verify_status(user_id, is_verified=False)
 
                 if "verify_" in message.text:
                     _, token = message.text.split("_", 1)
@@ -88,11 +67,11 @@ async def start_command(client: Bot, message: Message):
                         return await message.reply(
                             "Your token is invalid or expired. Try again by clicking /start."
                         )
-                    await client.db.update_verify_status(
+                    await db.update_verify_status(
                         user_id, is_verified=True, verified_time=time.time()
                     )
-                    cur = await client.db.get_verify_count(user_id)
-                    await client.db.set_verify_count(user_id, cur + 1)
+                    cur = await db.get_verify_count(user_id)
+                    await db.set_verify_count(user_id, cur + 1)
                     return await message.reply(
                         f"✅ Verified! Valid for {get_exp_time(vry_exp)}.",
                         quote=True,
@@ -100,14 +79,14 @@ async def start_command(client: Bot, message: Message):
 
                 if not verify["is_verified"] and not is_premium:
                     token = ''.join(random.choices(ss_botz.ascii_letters + ss_botz.digits, k=10))
-                    await client.db.update_verify_status(user_id, verify_token=token, link="")
+                    await db.update_verify_status(user_id, verify_token=token, link="")
                     short = await get_shortlink(
                         vry_url, vry_api,
                         f"https://telegram.dog/{client.username}?start=verify_{token}",
                     )
-                    prem_url = await client.db.get_premium_url()
-                    return await send_photo_cached(
-                        client, message, client.shortener_pic,
+                    prem_url = await db.get_premium_url()
+                    return await message.reply_photo(
+                        photo=SHORTENER_PIC,
                         caption=(
                             f"<b>Your token has expired. Please refresh your token to continue.</b>\n\n"
                             f"<b>Token Timeout:</b> {get_exp_time(vry_exp)}\n\n"
@@ -123,11 +102,11 @@ async def start_command(client: Bot, message: Message):
                         quote=True,
                     )
 
-    file_auto_del = await client.db.get_del_timer()
+    file_auto_del = await db.get_del_timer()
 
-    if not await client.db.present_user(user_id):
+    if not await db.present_user(user_id):
         try:
-            await client.db.add_user(user_id)
+            await db.add_user(user_id)
         except Exception:
             pass
 
@@ -141,7 +120,7 @@ async def start_command(client: Bot, message: Message):
             else:
                 base64_string = basic
 
-            if await client.db.get_shortner_status():
+            if await db.get_shortner_status():
                 if not is_premium and user_id != OWNER_ID and not basic.startswith("yu3elk"):
                     await short_url(client, message, base64_string)
                     return
@@ -176,11 +155,11 @@ async def start_command(client: Bot, message: Message):
             await temp.delete()
 
         sent_msgs = []
-        custom = await client.db.get_custom_caption()
-        hide = await client.db.get_hide_caption()
-        btn_on = await client.db.get_button_status()
-        btn = await client.db.get_button()
-        protect = await client.db.get_protect_content()
+        custom = await db.get_custom_caption()
+        hide = await db.get_hide_caption()
+        btn_on = await db.get_button_status()
+        btn = await db.get_button()
+        protect = await db.get_protect_content()
 
         for msg in messages:
             orig = msg.caption.html if msg.caption else ""
@@ -197,7 +176,7 @@ async def start_command(client: Bot, message: Message):
                 await asyncio.sleep(0.5)
                 sent_msgs.append(snt)
             except FloodWait as e:
-                await asyncio.sleep(_wait(e))
+                await asyncio.sleep(e.x)
                 snt = await msg.copy(
                     chat_id=user_id, caption=caption,
                     parse_mode=ParseMode.HTML,
@@ -208,19 +187,26 @@ async def start_command(client: Bot, message: Message):
             except Exception:
                 pass
 
-        # Auto-delete is queued in Mongo and handled by the scheduler
-        # (no sleeping inside the handler, survives restarts/sleep).
-        if file_auto_del > 0 and sent_msgs:
+        if file_auto_del > 0:
             note = await message.reply(
                 f"<b>Tʜɪs Fɪʟᴇ ᴡɪʟʟ ʙᴇ Dᴇʟᴇᴛᴇᴅ ɪɴ {get_exp_time(file_auto_del)}.</b>"
             )
-            ids_to_delete = [m.id for m in sent_msgs] + [note.id]
-            await client.db.add_autodel(user_id, ids_to_delete, file_auto_del)
+            await asyncio.sleep(file_auto_del)
+            for m in sent_msgs:
+                try:
+                    await m.delete()
+                except Exception:
+                    pass
+            try:
+                await note.delete()
+            except Exception:
+                pass
+            await message.reply("<b><i>Time is over Your files has been deleted. ✅</i></b>")
     else:
         # welcome screen
-        await send_photo_cached(
-            client, message, client.start_pic,
-            caption=client.start_msg.format(
+        await message.reply_photo(
+            photo=START_PIC,
+            caption=START_MSG.format(
                 first=message.from_user.first_name,
                 last=message.from_user.last_name,
                 username=None if not message.from_user.username else '@' + message.from_user.username,
@@ -239,19 +225,19 @@ async def start_command(client: Bot, message: Message):
 # ═══════════════════════════════════════════════════════════════════════
 #  SHORTLINK WRAPPER
 # ═══════════════════════════════════════════════════════════════════════
-async def short_url(client: Bot, message: Message, base64_string: str):
-    cfg = await client.db.get_shortener_cfg()
+async def short_url(client: Client, message: Message, base64_string: str):
+    cfg = await db.get_shortener_cfg()
     if cfg["api"] == "Not Set" or cfg["url"] == "Not Set":
         return
 
     prem_link = f"https://t.me/{client.username}?start=yu3elk{base64_string}7"
     short_link = await get_shortlink(cfg["url"], cfg["api"], prem_link)
     tutorial = cfg["tutorial"]
-    prem_url = await client.db.get_premium_url()
+    prem_url = await db.get_premium_url()
 
-    await send_photo_cached(
-        client, message, client.shortener_pic,
-        caption=client.short_msg,
+    await message.reply_photo(
+        photo=SHORTENER_PIC,
+        caption=SHORT_MSG,
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("• ᴏᴘᴇɴ ʟɪɴᴋ", url=short_link),
              InlineKeyboardButton("ᴛᴜᴛᴏʀɪᴀʟ •", url=tutorial)],
@@ -263,26 +249,29 @@ async def short_url(client: Bot, message: Message, base64_string: str):
 # ═══════════════════════════════════════════════════════════════════════
 #  NOT-JOINED (force-sub prompt)
 # ═══════════════════════════════════════════════════════════════════════
-async def not_joined(client: Bot, message: Message):
+chat_data_cache = {}
+
+
+async def not_joined(client: Client, message: Message):
     temp = await message.reply("<b><i>Checking Subscription...</i></b>")
     user_id = message.from_user.id
     buttons = []
     count = 0
 
     try:
-        all_channels = await client.db.show_channels()
-        fs_exp = await client.db.get_fs_timer()
+        all_channels = await db.show_channels()
+        fs_exp = await db.get_fs_timer()
         for chat_id in all_channels:
-            mode = await client.db.get_channel_mode(chat_id)
+            mode = await db.get_channel_mode(chat_id)
             await message.reply_chat_action(ChatAction.TYPING)
 
             if not await is_sub(client, user_id, chat_id):
                 try:
-                    if chat_id in client.chat_data_cache:
-                        data = client.chat_data_cache[chat_id]
+                    if chat_id in chat_data_cache:
+                        data = chat_data_cache[chat_id]
                     else:
                         data = await client.get_chat(chat_id)
-                        client.chat_data_cache[chat_id] = data
+                        chat_data_cache[chat_id] = data
 
                     name = data.title
                     if mode == "on" and not data.username:
@@ -320,9 +309,9 @@ async def not_joined(client: Bot, message: Message):
         except IndexError:
             pass
 
-        await send_photo_cached(
-            client, message, client.force_pic,
-            caption=client.force_msg.format(
+        await message.reply_photo(
+            photo=FORCE_PIC,
+            caption=FORCE_MSG.format(
                 first=message.from_user.first_name,
                 last=message.from_user.last_name,
                 username=None if not message.from_user.username else '@' + message.from_user.username,
@@ -340,16 +329,16 @@ async def not_joined(client: Bot, message: Message):
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  /profile
+#  /profile  (replaces /plan and /myplan)
 # ═══════════════════════════════════════════════════════════════════════
 @Bot.on_message(filters.command('profile') & filters.private)
-async def profile_cmd(client: Bot, message: Message):
+async def profile_cmd(client: Client, message: Message):
     user = message.from_user
-    premium = await client.prem.is_premium_user(user.id)
+    premium = await is_premium_user(user.id)
 
     if premium:
         plan_line = "🔸 Plan: Premium"
-        details = await client.prem.check_user_plan(user.id)
+        details = await check_user_plan(user.id)
         details_line = f"🔸 Details: {details}"
         ads_line = "🔸 Ads: Disabled"
         req_line = "🔸 Requests: Enabled"
@@ -373,9 +362,9 @@ async def profile_cmd(client: Bot, message: Message):
 #  /help
 # ═══════════════════════════════════════════════════════════════════════
 @Bot.on_message(filters.command('help') & filters.private)
-async def help_cmd(client: Bot, message: Message):
+async def help_cmd(client: Client, message: Message):
     await message.reply_text(
-        text=client.help_txt,
+        text=HELP_TXT,
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton('• ʙᴀᴄᴋ', callback_data='start'),
              InlineKeyboardButton("ᴄʟᴏꜱᴇ •", callback_data="close")],
@@ -388,7 +377,7 @@ async def help_cmd(client: Bot, message: Message):
 #  /cc  — full command list (owner + admins)
 # ═══════════════════════════════════════════════════════════════════════
 @Bot.on_message(filters.command('cc') & filters.private & admin)
-async def cc_cmd(client: Bot, message: Message):
+async def cc_cmd(client: Client, message: Message):
     text = (
         "<b>📋 Aʟʟ Cᴏᴍᴍᴀɴᴅs</b>\n\n"
         "<blockquote expandable><b>— Usᴇʀ —</b>\n"
@@ -398,7 +387,6 @@ async def cc_cmd(client: Bot, message: Message):
         "/help — help list\n\n"
         "<b>— Aᴅᴍɪɴ —</b>\n"
         "/settings — open settings panel\n"
-        "/fsettings — global settings (owner only)\n"
         "/cc — this list\n"
         "/broadcast — normal broadcast\n"
         "/dbroadcast &lt;secs&gt; — broadcast with auto-delete\n"
@@ -409,22 +397,20 @@ async def cc_cmd(client: Bot, message: Message):
         "/gl — auto-upload multiple files\n"
         "/gl1 — auto-upload one file\n"
         "/spoiler — reply to photo, resend as spoiler\n"
-        "/hidespoiler — alias of /spoiler\n"
-        "/fbroadcast — broadcast to all bots\n"
-        "/fdbroadcast &lt;secs&gt; — broadcast all bots with auto-delete\n</blockquote>"
+        "/hidespoiler — alias of /spoiler\n</blockquote>"
     )
     await message.reply(text)
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  /request  (premium only, max 3 per hour, per-bot)
+#  /request  (premium only, max 3 per hour)
 # ═══════════════════════════════════════════════════════════════════════
 @Bot.on_message(filters.command("request") & filters.private)
-async def request_command(client: Bot, message: Message):
+async def request_command(client: Client, message: Message):
     user = message.from_user
 
-    if not await client.prem.is_premium_user(user.id):
-        prem_url = await client.db.get_premium_url()
+    if not await is_premium_user(user.id):
+        prem_url = await db.get_premium_url()
         return await message.reply(
             "❌ Only premium users can make requests.",
             reply_markup=InlineKeyboardMarkup([
@@ -432,7 +418,7 @@ async def request_command(client: Bot, message: Message):
             ])
         )
 
-    if await is_request_flood(client, user.id):
+    if await is_request_flood(user.id):
         return await message.reply(
             "⚠️ Too many requests! Please wait 1 hour.",
             quote=True
@@ -451,7 +437,6 @@ async def request_command(client: Bot, message: Message):
         await client.send_message(
             ADMIN_CHANNEL,
             f"🎯 <b>New Premium Request</b>\n\n"
-            f"🤖 Bot: @{client.username}\n"
             f"👤 User: {user.mention}\n"
             f"🆔 ID: <code>{user.id}</code>\n"
             f"📝 Request: <code>{request_text}</code>\n\n"
@@ -461,7 +446,7 @@ async def request_command(client: Bot, message: Message):
             ])
         )
 
-        await log_request_attempt(client, user.id)
+        await log_request_attempt(user.id)
 
         await message.reply(
             "✅ Your request has been sent to our team!\n"
@@ -475,31 +460,32 @@ async def request_command(client: Bot, message: Message):
             "❌ Failed to send your request. Please try again later.",
             quote=True
         )
-
-
+        
 # ═══════════════════════════════════════════════════════════════════════
-#  Fallback — unwanted messages (normal users only)
+#  Response for Other None Related or UnWanted Messages
 # ═══════════════════════════════════════════════════════════════════════
 @Bot.on_message(filters.private & filters.text)
-async def fallback_text_handler(client: Bot, message: Message):
+async def fallback_text_handler(client, message):
     uid = message.from_user.id
-    if uid == OWNER_ID or await client.db.admin_exist(uid):
+    if uid == OWNER_ID or await db.admin_exist(uid):
         return
-    if (message.chat.id, uid) in client.pending:
+    from plugins.panel import PENDING
+    if (message.chat.id, uid) in PENDING:
         return
     text = (message.text or "").strip()
     if text.startswith("/") and text[1:].split()[0].split("@")[0].lower() in {
         "start", "help", "request", "profile"
     }:
         return
-    await message.reply(client.fallback_msg, quote=True)
+    await message.reply(FALLBACK_MSG, quote=True)
 
 
 @Bot.on_message(filters.private & ~filters.text & ~filters.service)
-async def fallback_media_handler(client: Bot, message: Message):
+async def fallback_media_handler(client, message):
     uid = message.from_user.id
-    if uid == OWNER_ID or await client.db.admin_exist(uid):
+    if uid == OWNER_ID or await db.admin_exist(uid):
         return
-    if (message.chat.id, uid) in client.pending:
+    from plugins.panel import PENDING
+    if (message.chat.id, uid) in PENDING:
         return
-    await message.reply(client.fallback_msg, quote=True)
+    await message.reply(FALLBACK_MSG, quote=True)
